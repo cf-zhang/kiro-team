@@ -19,8 +19,17 @@ pane_in_menu() { tmux capture-pane -t "$1" -p 2>/dev/null | grep -q '↑↓ to n
 
 # 把文本作为输入发给某个窗格。先发文本,稍等再回车,避免被 TUI 吞掉。
 # 窗格停在菜单上时最多等 60 秒,仍未处理则放弃,不注入。
+# 窗格里的 kiro 是否已启动完毕、可以接收输入(界面底部出现 "/quit to exit")。
+# 刚 spawn 的 worker 还没启动完时发送文本,文本会被终端回显后丢掉,任务不会被处理。
+pane_ready() { tmux capture-pane -t "$1" -p 2>/dev/null | grep -q '/quit to exit'; }
+
 send() {
   local i
+  for i in $(seq 1 60); do
+    pane_ready "$1" && break
+    [ "$i" = 60 ] && echo "警告: 窗格 $1 在 120 秒内未就绪,仍尝试发送" >&2
+    sleep 2
+  done
   for i in $(seq 1 30); do
     pane_in_menu "$1" || break
     [ "$i" = 30 ] && die "窗格 $1 停在选择菜单上,未发送。请切到该窗格手动处理后重试"
