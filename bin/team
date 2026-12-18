@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# team: 在 tmux 中管理一组 kiro worker 的控制脚本。
+# 指挥者和 worker 都通过它操作,所有状态保存在 $TEAM_HOME 下的文件里。
+set -euo pipefail
+
+TEAM_HOME="${TEAM_HOME:-$HOME/.kiro/.team}"
+SESSION="${TEAM_SESSION:-team}"
+KIRO_CMD="${TEAM_KIRO_CMD:-kiro-cli chat}"
+BOARD="$TEAM_HOME/board.tsv"
+
+die() { echo "team: $*" >&2; exit 1; }
+
+project_dir() { [ -f "$TEAM_HOME/project" ] && cat "$TEAM_HOME/project" || die "未初始化,请先运行 team init <项目目录>"; }
+manager_pane() { [ -f "$TEAM_HOME/manager_pane" ] && cat "$TEAM_HOME/manager_pane" || die "未找到指挥者窗格,请用 team start 启动"; }
+pane_alive() { tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -qx "$1"; }
+
+# 窗格是否停在选择菜单上(风险确认、工具审批等)。此时发回车会误选选项。
+pane_in_menu() { tmux capture-pane -t "$1" -p 2>/dev/null | grep -q '↑↓ to navigate'; }
+
+# 把文本作为输入发给某个窗格。先发文本,稍等再回车,避免被 TUI 吞掉。
+# 窗格停在菜单上时最多等 60 秒,仍未处理则放弃,不注入。
+send() {
+  local i
+  for i in $(seq 1 30); do
+    pane_in_menu "$1" || break
+    [ "$i" = 30 ] && die "窗格 $1 停在选择菜单上,未发送。请切到该窗格手动处理后重试"
+    sleep 2
+  done
+  tmux send-keys -t "$1" -l -- "$2"
+  sleep 0.4
+  tmux send-keys -t "$1" Enter
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || die "名称只能包含字母、数字、下划线、连字符: $1"; }
+valid_id()   { [[ "$1" =~ ^T[0-9]{3,}$ ]] || die "任务 ID 格式应为 T001: $1"; }
+
+worker_var() { # worker_var <name> <KEY>
+  local f="$TEAM_HOME/workers/$1.env"
+  [ -f "$f" ] || die "worker 不存在: $1"
+  grep -m1 "^$2=" "$f" | cut -d= -f2-
+}
+
+cmd_init() {
+  local proj="${1:-$PWD}"
+  proj="$(cd "$proj" && pwd)"
+  mkdir -p "$TEAM_HOME"/{tasks,results,inbox,workers,worktrees,context,sessions,baseline}
+  echo "$proj" > "$TEAM_HOME/project"
+  [ -f "$BOARD" ] || printf 'id\ttitle\tworker\tstatus\n' > "$BOARD"
+  [ -f "$TEAM_HOME/context/project.md" ] || sed "s#{{PROJECT}}#$proj#g" "$TEAM_HOME/templates/project.md" > "$TEAM_HOME/context/project.md"
+  [ -f "$TEAM_HOME/context/transcript.md" ] || printf '# 与用户的关键对话记录\n' > "$TEAM_HOME/context/transcript.md"
+  echo "已初始化,项目目录: $proj"
+}
+
+# ---------- 会话记录与恢复 ----------
+trust_flag() { # trust_flag manager|workers
+  [ -f "$TEAM_HOME/trust_$1" ] && echo "--trust-all-tools" || true
+}
+
+list_sessions() { # list_sessions <cwd>: 输出 "id<TAB>updatedAt",按更新时间倒序
+  ( cd "$1" && kiro-cli chat --list-sessions -f json 2>/dev/null ) | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+rows = [x for e in data for x in e.get("sessions", [])]
+rows.sort(key=lambda x: x.get("updatedAt", ""), reverse=True)
+for x in rows:
+    print(x["sessionId"] + "\t" + x.get("updatedAt", ""))
+'
+}
+
+snapshot() { # snapshot <key> <cwd>: 记录启动前已有的会话,用于之后识别新会话
+  mkdir -p "$TEAM_HOME/baseline"
+  list_sessions "$2" | cut -f1 > "$TEAM_HOME/baseline/$1"
+}
+
+pick_session() { # pick_session <key> <cwd>
+  local key="$1" dir="$2" cur="" ids claimed id
+  mkdir -p "$TEAM_HOME/sessions"
+  [ -f "$TEAM_HOME/sessions/$key" ] && cur="$(cat "$TEAM_HOME/sessions/$key")"
+  ids="$(list_sessions "$dir" | cut -f1)"
+  if [ -n "$cur" ] && grep -qx "$cur" <<<"$ids"; then echo "$cur"; return; fi
+  claimed="$(cat "$TEAM_HOME"/sessions/* 2>/dev/null || true)"
+  while read -r id; do
+    [ -n "$id" ] || continue
+    grep -qx "$id" "$TEAM_HOME/baseline/$key" 2>/dev/null && continue
+    grep -qx "$id" <<<"$claimed" && continue
+    echo "$id"; return 0
+  done <<<"$ids"
+  return 0
+}
+
+save_one() {
+  local key="$1" dir="$2" sid
+  sid="$(pick_session "$key" "$dir")" || sid=""
+  if [ -n "$sid" ]; then echo "$sid" > "$TEAM_HOME/sessions/$key"; echo "$key: $sid"
+  else echo "$key: 暂无可保存的会话(需要先发过消息)"; fi
+}
+
+cmd_save() {
+  local f n
+  save_one manager "$(project_dir)"
+  shopt -s nullglob
+  for f in "$TEAM_HOME"/workers/*.env; do n="$(basename "$f" .env)"; save_one "$n" "$(worker_var "$n" DIR)"; done
+}
+
+resume_flag() { # resume_flag <key>
+  [ -s "$TEAM_HOME/sessions/$1" ] && echo "--resume-id $(cat "$TEAM_HOME/sessions/$1")" || true
+}
+
+parse_trust_flags() { # 解析 --trust-all/--trust-manager/--trust-workers/--no-trust,其余参数放入 REST
+  REST=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --trust-all) : > "$TEAM_HOME/trust_manager"; : > "$TEAM_HOME/trust_workers" ;;
+      --trust-manager) : > "$TEAM_HOME/trust_manager" ;;
+      --trust-workers) : > "$TEAM_HOME/trust_workers" ;;
+      --no-trust) rm -f "$TEAM_HOME/trust_manager" "$TEAM_HOME/trust_workers" ;;
+      *) REST+=("$1") ;;
+    esac
+    shift
+  done
+}
+
+has_leftover() {
+  shopt -s nullglob
+  local w=("$TEAM_HOME"/workers/*.env)
+  [ -s "$TEAM_HOME/sessions/manager" ] || [ ${#w[@]} -gt 0 ]
+}
+
+clear_runtime() {
+  rm -f "$TEAM_HOME"/workers/*.env "$TEAM_HOME"/sessions/* "$TEAM_HOME"/baseline/* "$TEAM_HOME/manager_pane"
+}
+
+create_manager_pane() { # 创建 tmux 会话和指挥者窗格
+  local proj="$1" pane
+  pane=$(tmux new-session -d -s "$SESSION" -c "$proj" -P -F '#{pane_id}' \
+    "TEAM_HOME='$TEAM_HOME' $KIRO_CMD --agent team-manager $(trust_flag manager) $(resume_flag manager)")
+  echo "$pane" > "$TEAM_HOME/manager_pane"
+  tmux select-pane -t "$pane" -T manager
+  # 仅作用于 team 会话,不改用户的 ~/.tmux.conf
+  tmux set-option -t "$SESSION" mouse on
+  tmux set-option -w -t "$SESSION" pane-border-status top
+  tmux set-option -w -t "$SESSION" pane-border-format ' #{pane_title} '
+}
+
+attach_session() {
+  [ -z "${TEAM_NO_ATTACH:-}" ] || return 0
+  if [ -n "${TMUX:-}" ]; then tmux switch-client -t "$SESSION"; else tmux attach -t "$SESSION"; fi
+}
+
+cmd_start() {
+  command -v tmux >/dev/null || die "未安装 tmux"
+  local fresh=0 a rest=()
+  for a in "$@"; do if [ "$a" = "--fresh" ]; then fresh=1; else rest+=("$a"); fi; done
+  mkdir -p "$TEAM_HOME"
+  parse_trust_flags "${rest[@]}"
+  cmd_init "${REST[0]:-$PWD}"
+  local proj; proj="$(project_dir)"
+  if tmux has-session -t "$SESSION" 2>/dev/null; then
+    echo "会话 $SESSION 已存在,直接连接"
+  else
+    if has_leftover; then
+      if [ "$fresh" = 1 ]; then clear_runtime
+      else die "检测到上次遗留的状态。用 team resume 恢复,或加 --fresh 丢弃后重新开始"; fi
+    fi
+    snapshot manager "$proj"
+    create_manager_pane "$proj"
+  fi
+  attach_session
+}
+
+launch_worker() { # launch_worker <name> <dir> <agent>
+  local name="$1" dir="$2" agent="$3" mp pane
+  mp="$(manager_pane)"
+  pane=$(tmux split-window -d -t "$mp" -c "$dir" -P -F '#{pane_id}' \
+    "TEAM_HOME='$TEAM_HOME' TEAM_WORKER='$name' $KIRO_CMD --agent $agent $(trust_flag workers) $(resume_flag "$name")")
+  tmux select-pane -t "$pane" -T "$name"
+  tmux select-layout -t "$mp" main-vertical >/dev/null 2>&1 || true
+  echo "$pane"
+}
+
+cmd_spawn() {
+  local name="${1:-}"; shift || true
+  [ -n "$name" ] || die "用法: team spawn <名称> [--worktree] [--agent <agent名>]"
+  valid_name "$name"
+  [ ! -f "$TEAM_HOME/workers/$name.env" ] || die "worker 已存在: $name"
+  local use_wt=0 agent="team-worker"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --worktree) use_wt=1 ;;
+      --agent) agent="${2:?--agent 需要参数}"; shift ;;
+      *) die "未知参数: $1" ;;
+    esac
+    shift
+  done
+  local proj dir branch=""
+  proj="$(project_dir)"; dir="$proj"
+  if [ "$use_wt" = 1 ]; then
+    git -C "$proj" rev-parse --git-dir >/dev/null 2>&1 || die "项目不是 git 仓库,无法使用 --worktree"
+    branch="team/$name"
+    dir="$TEAM_HOME/worktrees/$name"
+    git -C "$proj" worktree add -b "$branch" "$dir" >/dev/null
+  else
+    echo "提示: 未使用 --worktree,该 worker 与指挥者共用目录,会话恢复时可能无法区分各自的会话" >&2
+  fi
+  rm -f "$TEAM_HOME/sessions/$name"
+  snapshot "$name" "$dir"
+  local pane; pane="$(launch_worker "$name" "$dir" "$agent")"
+  printf 'PANE=%s\nDIR=%s\nAGENT=%s\nBRANCH=%s\n' "$pane" "$dir" "$agent" "$branch" > "$TEAM_HOME/workers/$name.env"
+  echo "已创建 worker $name (窗格 $pane, 目录 $dir)"
+}
+
+cmd_resume() {
+  command -v tmux >/dev/null || die "未安装 tmux"
+  parse_trust_flags "$@"
+  local proj; proj="$(project_dir)"
+  [ -s "$TEAM_HOME/sessions/manager" ] || die "没有已保存的指挥者会话。可先在原会话中运行 team save,或用 team start"
+  if tmux has-session -t "$SESSION" 2>/dev/null; then
+    echo "tmux 会话 $SESSION 仍在运行,只补建已丢失的窗格"
+  else
+    create_manager_pane "$proj"
+    echo "指挥者已恢复: $(cat "$TEAM_HOME/sessions/manager")"
+  fi
+  local f n pane dir agent
+  shopt -s nullglob
+  for f in "$TEAM_HOME"/workers/*.env; do
+    n="$(basename "$f" .env)"
+    pane="$(worker_var "$n" PANE)"
+    pane_alive "$pane" && continue
+    dir="$(worker_var "$n" DIR)"; agent="$(worker_var "$n" AGENT)"
+    if [ ! -d "$dir" ]; then echo "跳过 $n: 目录不存在 $dir" >&2; continue; fi
+    pane="$(launch_worker "$n" "$dir" "$agent")"
+    printf 'PANE=%s\nDIR=%s\nAGENT=%s\nBRANCH=%s\n' "$pane" "$dir" "$agent" "$(worker_var "$n" BRANCH)" > "$f"
+    if [ -s "$TEAM_HOME/sessions/$n" ]; then echo "worker $n 已恢复: $(cat "$TEAM_HOME/sessions/$n")"
+    else echo "worker $n 没有保存的会话,已用全新会话启动"; fi
+  done
+  attach_session
+}
+
+cmd_stop() { # 保存会话后关闭整个 tmux 会话
+  cmd_save || true
+  tmux kill-session -t "$SESSION" 2>/dev/null && echo "已关闭 tmux 会话 $SESSION。用 team resume 恢复"
+}
+
+cmd_task_new() {
+  local title="${1:-}"
+  [ -n "$title" ] || die "用法: team task new <标题>"
+  local n id
+  n=$(find "$TEAM_HOME/tasks" -maxdepth 1 -name 'T*.md' | wc -l)
+  id=$(printf 'T%03d' $((n + 1)))
+  sed -e "s#{{ID}}#$id#g" -e "s#{{TITLE}}#$title#g" "$TEAM_HOME/templates/task.md" > "$TEAM_HOME/tasks/$id.md"
+  printf '%s\t%s\t-\ttodo\n' "$id" "$title" >> "$BOARD"
+  echo "$TEAM_HOME/tasks/$id.md"
+}
+
+board_set() { # board_set <id> <status> [worker]
+  local id="$1" st="$2" w="${3:-}" tmp
+  tmp="$(mktemp)"
+  awk -F'\t' -v OFS='\t' -v id="$id" -v st="$st" -v w="$w" \
+    'NR>1 && $1==id { $4=st; if (w!="") $3=w } { print }' "$BOARD" > "$tmp"
+  mv "$tmp" "$BOARD"
+}
+
+cmd_assign() {
+  local name="${1:-}" id="${2:-}"
+  [ -n "$name" ] && [ -n "$id" ] || die "用法: team assign <worker> <任务ID>"
+  valid_id "$id"
+  [ -f "$TEAM_HOME/tasks/$id.md" ] || die "任务文件不存在: $id"
+  local pane; pane="$(worker_var "$name" PANE)"
+  pane_alive "$pane" || die "worker 窗格已不存在: $name"
+  local wdir; wdir="$(worker_var "$name" DIR)"
+  board_set "$id" doing "$name"
+  send "$pane" "你的名字是 $name,工作目录 $wdir。请阅读并执行任务文件 $TEAM_HOME/tasks/$id.md ,先读其中列出的上下文文件。完成后把结果写入 $TEAM_HOME/results/$id.md ,再运行: $TEAM_HOME/bin/team notify $id <done|blocked|failed>"
+  echo "已把 $id 派给 $name"
+}
+
+cmd_msg() {
+  local name="${1:-}"; shift || true
+  local text="$*"
+  [ -n "$name" ] && [ -n "$text" ] || die "用法: team msg <worker> <消息>"
+  local pane; pane="$(worker_var "$name" PANE)"
+  pane_alive "$pane" || die "worker 窗格已不存在: $name"
+  printf '\n## %s 指挥者\n%s\n' "$(date '+%F %T')" "$text" >> "$TEAM_HOME/inbox/$name.md"
+  send "$pane" "指挥者有新消息,请阅读 $TEAM_HOME/inbox/$name.md 末尾并按其处理。"
+  echo "已通知 $name"
+}
+
+cmd_notify() { # worker 调用,通知指挥者
+  local id="${1:-}" st="${2:-}"
+  [ -n "$id" ] && [ -n "$st" ] || die "用法: team notify <任务ID> <done|blocked|failed|question>"
+  valid_id "$id"
+  case "$st" in done|blocked|failed|question) ;; *) die "状态须为 done|blocked|failed|question" ;; esac
+  local who="${TEAM_WORKER:-unknown}"
+  board_set "$id" "$st"
+  send "$(manager_pane)" "[team] $who 报告 $id 状态为 $st。请阅读 $TEAM_HOME/results/$id.md 并处理。"
+  cmd_save >/dev/null 2>&1 || true
+  echo "已通知指挥者"
+}
+
+cmd_status() {
+  [ -f "$BOARD" ] || die "未初始化"
+  echo "== 任务看板 =="
+  column -t -s "$(printf '\t')" "$BOARD"
+  echo
+  echo "== Worker =="
+  local f n pane state
+  shopt -s nullglob
+  for f in "$TEAM_HOME"/workers/*.env; do
+    n="$(basename "$f" .env)"
+    pane="$(worker_var "$n" PANE)"
+    if pane_alive "$pane"; then state=alive; else state=dead; fi
+    echo "$n  pane=$pane  $state  dir=$(worker_var "$n" DIR)"
+  done
+}
+
+cmd_peek() {
+  local name="${1:-}" lines="${2:-60}"
+  [ -n "$name" ] || die "用法: team peek <worker> [行数]"
+  tmux capture-pane -t "$(worker_var "$name" PANE)" -p -S "-$lines"
+}
+
+cmd_collect() {
+  local id="${1:-}"; [ -n "$id" ] || die "用法: team collect <任务ID>"
+  valid_id "$id"
+  [ -f "$TEAM_HOME/results/$id.md" ] || die "尚无结果: $id"
+  cat "$TEAM_HOME/results/$id.md"
+}
+
+cmd_ctx() { # 追加一条项目级上下文
+  local text="$*"; [ -n "$text" ] || die "用法: team ctx <内容>"
+  printf -- '- [%s] %s\n' "$(date '+%F')" "$text" >> "$TEAM_HOME/context/project.md"
+  echo "已追加到 project.md"
+}
+
+cmd_kill() {
+  local name="${1:-}"; [ -n "$name" ] || die "用法: team kill <worker>"
+  local pane; pane="$(worker_var "$name" PANE)"
+  pane_alive "$pane" && tmux kill-pane -t "$pane"
+  local br; br="$(worker_var "$name" BRANCH)"
+  rm -f "$TEAM_HOME/workers/$name.env" "$TEAM_HOME/sessions/$name" "$TEAM_HOME/baseline/$name"
+  echo "已关闭 $name"
+  [ -z "$br" ] || echo "注意: 分支 $br 和目录 $TEAM_HOME/worktrees/$name 已保留,合并后用 git worktree remove 清理"
+}
+
+cmd_killall() {
+  local f n
+  shopt -s nullglob
+  for f in "$TEAM_HOME"/workers/*.env; do n="$(basename "$f" .env)"; cmd_kill "$n"; done
+}
+
+usage() {
+  cat <<EOF
+用法: team <命令>
+  init [项目目录]              初始化状态目录并记录项目路径
+  start [选项] [项目目录]      创建 tmux 会话并在主窗口启动指挥者
+      --trust-all              指挥者和 worker 都加 --trust-all-tools
+      --trust-manager          仅指挥者加 --trust-all-tools
+      --trust-workers          仅 worker 加 --trust-all-tools
+      --no-trust               清除上述设置(设置会保存,下次沿用)
+      --fresh                  丢弃上次遗留的会话记录,重新开始
+  resume [选项]                用 --resume-id 恢复指挥者和所有 worker(选项同 start)
+  save                         记录指挥者和 worker 的会话 ID(notify 时也会自动记录)
+  stop                         保存会话 ID 后关闭 tmux 会话
+  spawn <名称> [--worktree] [--agent <名>]
+                               新建 worker 窗格(--worktree 使用独立 git worktree)
+  task new <标题>              从模板创建任务文件,打印路径
+  assign <worker> <任务ID>     把任务派给 worker
+  msg <worker> <消息>          给 worker 追加指示
+  notify <任务ID> <状态>       worker 通知指挥者(done|blocked|failed|question)
+  status                       查看看板和 worker 状态
+  peek <worker> [行数]         查看 worker 窗格最近输出
+  collect <任务ID>             读取任务结果
+  ctx <内容>                   追加一条项目级上下文
+  kill <worker> | killall      关闭 worker
+EOF
+}
+
+main() {
+  local c="${1:-}"; shift || true
+  case "$c" in
+    init) cmd_init "$@" ;;
+    start) cmd_start "$@" ;;
+    resume) cmd_resume "$@" ;;
+    save) cmd_save ;;
+    stop) cmd_stop ;;
+    spawn) cmd_spawn "$@" ;;
+    task) [ "${1:-}" = new ] || die "用法: team task new <标题>"; shift; cmd_task_new "$*" ;;
+    assign) cmd_assign "$@" ;;
+    msg) cmd_msg "$@" ;;
+    notify) cmd_notify "$@" ;;
+    status) cmd_status ;;
+    peek) cmd_peek "$@" ;;
+    collect) cmd_collect "$@" ;;
+    ctx) cmd_ctx "$@" ;;
+    kill) cmd_kill "$@" ;;
+    killall) cmd_killall ;;
+    ""|-h|--help|help) usage ;;
+    *) usage; exit 1 ;;
+  esac
+}
+main "$@"

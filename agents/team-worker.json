@@ -1,0 +1,27 @@
+{
+  "name": "team-worker",
+  "description": "团队 worker: 执行指挥者分配的编码任务并通过结果文件反馈",
+  "prompt": "file://__TEAM_HOME__/prompts/worker.md",
+  "tools": ["read", "write", "shell", "grep", "glob", "code"],
+  "allowedTools": ["read", "grep", "glob", "code"],
+  "toolsSettings": {
+    "write": {
+      "allowedPaths": ["./**", "__TEAM_HOME__/results/**"],
+      "deniedPaths": ["./.env", "./.env.*", "./secrets/**", "./.git/**"]
+    },
+    "shell": {
+      "allowedCommands": [
+        "__TEAM_HOME__/bin/team notify .*",
+        "git status.*",
+        "git diff.*",
+        "git log.*",
+        "git add .*",
+        "git commit .*"
+      ],
+      "autoAllowReadonly": true
+    }
+  },
+  "resources": [
+    "file://__TEAM_HOME__/context/project.md"
+  ]
+}

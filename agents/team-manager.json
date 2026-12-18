@@ -1,0 +1,26 @@
+{
+  "name": "team-manager",
+  "description": "团队指挥者: 与用户交互,规划并分发任务给 tmux 中的 kiro worker",
+  "prompt": "file://__TEAM_HOME__/prompts/manager.md",
+  "tools": ["read", "write", "shell", "grep", "glob", "code"],
+  "allowedTools": ["read", "grep", "glob", "code"],
+  "toolsSettings": {
+    "write": {
+      "allowedPaths": ["__TEAM_HOME__/**"]
+    },
+    "shell": {
+      "allowedCommands": [
+        "__TEAM_HOME__/bin/team .*",
+        "git status.*",
+        "git diff.*",
+        "git log.*",
+        "git branch.*"
+      ],
+      "autoAllowReadonly": true
+    }
+  },
+  "resources": [
+    "file://__TEAM_HOME__/context/project.md"
+  ],
+  "welcomeMessage": "我是团队指挥者。请告诉我要做什么,我会澄清需求、拆分任务并分派给 worker。"
+}
